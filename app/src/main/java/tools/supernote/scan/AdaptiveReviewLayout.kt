@@ -6,17 +6,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Measures the controls before the viewer without moving the viewer's composition. */
+/** Measures a fitted, centered page viewer with controls anchored to the available edges. */
 @Composable
 internal fun AdaptiveReviewLayout(
     immersive: Boolean,
-    portraitViewerAspectRatio: Float?,
-    portraitViewerExtraHeight: Dp = 0.dp,
     header: @Composable () -> Unit,
     viewer: @Composable () -> Unit,
     actions: @Composable () -> Unit,
@@ -64,22 +61,16 @@ internal fun AdaptiveReviewLayout(
                 }
             } else {
                 val minimumViewerHeight = min(96.dp.roundToPx(), bodyHeight / 3)
-                val availableForViewer = (bodyHeight - minimumViewerHeight - gap).coerceAtLeast(0)
-                val desiredViewerHeight = portraitViewerAspectRatio
-                    ?.takeIf { it > 0f }
-                    ?.let { (width / it).roundToInt() + portraitViewerExtraHeight.roundToPx() }
-                    ?: Int.MAX_VALUE
                 val actionsMaxHeight = (bodyHeight - minimumViewerHeight - gap).coerceAtLeast(0)
                 val actionsPlaceable = children[2].measure(
                     Constraints(minWidth = width, maxWidth = width, maxHeight = actionsMaxHeight),
                 )
                 val remainingForViewer = (bodyHeight - actionsPlaceable.height - gap).coerceAtLeast(0)
-                val fittedViewerHeight = min(desiredViewerHeight, remainingForViewer)
-                val viewerPlaceable = children[1].measure(Constraints.fixed(width, fittedViewerHeight))
+                val viewerPlaceable = children[1].measure(Constraints.fixed(width, remainingForViewer))
                 layout(width, height) {
                     headerPlaceable.placeRelative(0, 0)
                     viewerPlaceable.placeRelative(0, bodyTop)
-                    actionsPlaceable.placeRelative(0, bodyTop + fittedViewerHeight + gap)
+                    actionsPlaceable.placeRelative(0, height - actionsPlaceable.height)
                 }
             }
         }

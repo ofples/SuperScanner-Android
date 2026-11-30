@@ -835,10 +835,12 @@ private fun ScanScreen(
         val captureControls: @Composable (Modifier, Boolean) -> Unit = { modifier, compact ->
             Row(modifier.height(if (compact) 68.dp else 72.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("${state.pages.size} ${if (state.pages.size == 1) "page" else "pages"}",
-                    Modifier.weight(1f).semantics { contentDescription = "${state.pages.size} captured pages" },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    Text("${state.pages.size} ${if (state.pages.size == 1) "page" else "pages"}",
+                        Modifier.semantics { contentDescription = "${state.pages.size} captured pages" },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1)
+                }
                 val snapEnabled = state.canSnap && !state.isSavingCapture && !state.isRecognizing &&
                     !state.isSavingGallery && state.storageError.isBlank()
                 Box(Modifier.size(if (compact) 64.dp else 72.dp).clip(RoundedCornerShape(50))
@@ -855,13 +857,21 @@ private fun ScanScreen(
                     if (state.isSavingCapture) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.primary)
                 }
-                OutlinedButton(onClick = { state.pages.lastOrNull()?.let { vm.openPage(it.id) } },
-                    enabled = state.pages.isNotEmpty() && !state.isRecognizing && !state.isSavingCapture &&
-                        !state.isSavingGallery && state.storageError.isBlank(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.weight(1f).height(48.dp).semantics {
-                        contentDescription = "Review captured pages"
-                    }.testTag("recognize_button")) { Text("Next") }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    if (state.pages.isNotEmpty()) {
+                        Button(onClick = { state.pages.lastOrNull()?.let { vm.openPage(it.id) } },
+                            enabled = !state.isRecognizing && !state.isSavingCapture &&
+                                !state.isSavingGallery && state.storageError.isBlank(),
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier.size(48.dp).semantics {
+                                contentDescription = "Review captured pages"
+                            }.testTag("recognize_button"),
+                            shape = RoundedCornerShape(16.dp)) {
+                            Icon(painterResource(R.drawable.ic_material_arrow_forward), contentDescription = null,
+                                modifier = Modifier.size(24.dp))
+                        }
+                    }
+                }
             }
         }
         val auxiliary: @Composable (Modifier, Boolean) -> Unit = { modifier, _ ->
@@ -1724,10 +1734,6 @@ private fun PagePreview(
 
     AdaptiveReviewLayout(
         immersive = immersive,
-        portraitViewerAspectRatio = selectedPage.width.toFloat().takeIf { selectedPage.width > 0 }?.let { width ->
-            selectedPage.height.toFloat().takeIf { it > 0 }?.let { height -> width / height }
-        },
-        portraitViewerExtraHeight = if (pages.size > 1) 24.dp else 0.dp,
         header = {
             if (!immersive) {
             Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1774,21 +1780,21 @@ private fun PagePreview(
             }
         },
         actions = {
-            if (!immersive) Column(Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(4.dp),
+            if (!immersive) Column(Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = { onSaveToGallery(selectedPage.id) },
                     enabled = !state.isSavingGallery && !isSharingOriginal && !state.isRecognizing,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.weight(1f).height(44.dp).testTag("save_page_to_gallery")) {
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("save_page_to_gallery")) {
                     if (state.isSavingGallery) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     else Text("Save image")
                 }
                 OutlinedButton(onClick = { onShareOriginal(selectedPage.id) },
                     enabled = !state.isSavingGallery && !isSharingOriginal && !state.isRecognizing,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.weight(1f).height(44.dp)
+                    modifier = Modifier.weight(1f).height(48.dp)
                         .semantics { contentDescription = "Share original page image" }.testTag("share_page_original")) {
                     if (isSharingOriginal) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     else Text("Share image")
@@ -1801,7 +1807,7 @@ private fun PagePreview(
             if (!state.previewFromResult) Button(onClick = vm::recognize,
                 enabled = pages.isNotEmpty() && !state.isRecognizing && !state.isSavingCapture &&
                     !state.isSavingGallery && !isSharingOriginal && state.storageError.isBlank(),
-                modifier = Modifier.fillMaxWidth().height(46.dp).testTag("review_recognize")) {
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("review_recognize")) {
                 if (state.isRecognizing) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                     Spacer(Modifier.width(8.dp))
@@ -1852,7 +1858,7 @@ private fun PagePreview(
             }
         },
         modifier = Modifier.fillMaxSize().then(
-            if (immersive) Modifier else Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+            if (immersive) Modifier else Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
         ),
     )
 }
