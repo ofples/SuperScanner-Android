@@ -6,6 +6,8 @@ Thanks for taking an interest in SuperScanner. Please open a focused issue or pu
 
 See the build requirements and commands in [README.md](README.md). Debug builds do not require signing credentials or an OpenAI account. Use fictional or otherwise non-sensitive content when developing and testing.
 
+GitHub Actions runs unit tests and lint. Build APKs and app bundles locally.
+
 ## Keep private data out of Git
 
 Do not commit API keys, OAuth tokens, signing material, personal captures, recognized text, device identifiers, local network addresses, private validation evidence, APKs, or generated build output. Do not paste secrets or personal content into issues or pull requests. If a credential is exposed, revoke it with its provider and report the exposure privately as described in [SECURITY.md](SECURITY.md).
