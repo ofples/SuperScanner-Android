@@ -31,10 +31,10 @@ android {
         applicationId = "com.yukti.superscanner"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.5.1"
+        versionCode = 18
+        versionName = "0.7.0"
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "tools.supernote.scan.SafeAndroidJUnitRunner"
     }
 
     if (signRelease) {

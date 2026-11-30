@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -38,6 +39,9 @@ class ViewModelRaceInstrumentedTest {
     private lateinit var store: SessionStore
     private lateinit var mirror: FakeMirrorSource
     private lateinit var recognition: FakeRecognitionSource
+    private val viewModelStore = ViewModelStore()
+    private val ownedViewModels = mutableListOf<AppViewModel>()
+    private var viewModelSequence = 0
 
     @Before fun setUp() {
         assumeTrue("Synthetic storage/recognition regressions may run only on an Android emulator.",
@@ -50,7 +54,13 @@ class ViewModelRaceInstrumentedTest {
         recognition = FakeRecognitionSource()
     }
 
-    @After fun tearDown() { root.deleteRecursively() }
+    @After fun tearDown() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ownedViewModels.forEach(AppViewModel::pauseMirror)
+            viewModelStore.clear()
+        }
+        root.deleteRecursively()
+    }
 
     @Test fun invalidApiKeySaveDoesNotWriteCandidateSettings() = runBlocking {
         val original = ScanSettings(model = "gpt-6-luna", glossary = "saved")
@@ -90,7 +100,8 @@ class ViewModelRaceInstrumentedTest {
         assertTrue(inFlight.interruptedRecognition)
         assertTrue(recognition.requestedFilesExisted)
         assertEquals(1, recognition.calls.get())
-        val capturedPath = inFlight.pages.single().path
+        val capturedPage = inFlight.pages.single()
+        val capturedPath = capturedPage.path
         assertTrue(File(capturedPath).isFile)
 
         release.complete("final synthetic transcript")
@@ -99,9 +110,15 @@ class ViewModelRaceInstrumentedTest {
                 it.pages.isEmpty() && it.resultText == "final synthetic transcript"
         }
         assertEquals(0, completed.currentPageCount)
-        val committed = awaitPersistedResultWithoutPages("final synthetic transcript")
+        val committed = awaitPersistedResultWithoutPendingPages("final synthetic transcript")
         assertEquals("final synthetic transcript", committed.resultText)
-        assertFalse(File(capturedPath).exists())
+        assertEquals(listOf(capturedPage.id), completed.resultPages.map(CapturedPage::id))
+        assertEquals(listOf(capturedPage.id), committed.resultPages.map(CapturedPage::id))
+        assertEquals(listOf(capturedPage.id), committed.history.single().sourcePages.map(CapturedPage::id))
+        assertTrue("The completed result must retain its original page for later re-recognition.", File(capturedPath).isFile)
+        val reloaded = SessionStore(context, directoryName).loadSession()
+        assertEquals(listOf(capturedPage.id), reloaded.resultPages.map(CapturedPage::id))
+        assertEquals(listOf(capturedPage.id), reloaded.history.single().sourcePages.map(CapturedPage::id))
         assertEquals(1, recognition.calls.get())
 
         vm.updateResultText("edited final synthetic transcript")
@@ -231,8 +248,8 @@ class ViewModelRaceInstrumentedTest {
                 return finish.await()
             }
         }
-        val vm = AppViewModel(application(), mirror, recognition, store, autoConnect = false,
-            galleryExporter = exporter)
+        val vm = track(AppViewModel(application(), mirror, recognition, store, autoConnect = false,
+            galleryExporter = exporter))
         vm.openPage(page.id)
         vm.savePageToGallery(page.id)
         vm.savePageToGallery(page.id)
@@ -314,6 +331,157 @@ class ViewModelRaceInstrumentedTest {
         assertEquals(listOf(originalPage.id), restored.pages.map(CapturedPage::id))
         assertEquals("result retained after failed reset", restored.resultText)
         assertArrayEquals(originalBytes, File(originalPage.path).readBytes())
+    }
+
+    @Test fun clearingPendingPagesKeepsLatestResultImagesHistoryAndSavedSettings() = runBlocking {
+        val settings = ScanSettings(model = "gpt-6.1-sol", glossary = "synthetic glossary",
+            instructions = "saved synthetic guidance")
+        val resultPage = syntheticPage(71)
+        val pendingPage = syntheticPage(72)
+        val active = ScanHistoryEntry("latest-history", 200L, "Latest synthetic transcript",
+            sourcePages = listOf(resultPage), title = "Latest synthetic title")
+        seedHistorySession(listOf(active), active, listOf(pendingPage), settings)
+        val vm = newViewModel()
+
+        assertEquals(listOf(pendingPage.id), vm.ui.value.pages.map(CapturedPage::id))
+        assertEquals(listOf(resultPage.id), vm.ui.value.resultPages.map(CapturedPage::id))
+        vm.requestClearPages()
+        assertTrue(vm.ui.value.showDiscardDialog)
+        vm.confirmClearPages()
+        val cleared = awaitUi(vm) { it.pages.isEmpty() && !it.isSavingCapture }
+
+        assertEquals("Latest synthetic transcript", cleared.resultText)
+        assertEquals(listOf(resultPage.id), cleared.resultPages.map(CapturedPage::id))
+        assertEquals(listOf(resultPage.id), cleared.history.single().sourcePages.map(CapturedPage::id))
+        assertTrue(File(resultPage.path).isFile)
+        assertFalse(File(pendingPage.path).exists())
+        val persisted = SessionStore(context, directoryName).loadSession()
+        assertEquals(listOf(resultPage.id), persisted.resultPages.map(CapturedPage::id))
+        assertEquals(settings, SessionStore(context, directoryName).loadSettings())
+    }
+
+    @Test fun newerSuccessfulScanRetainsEarlierHistoryImagesAndStoresNewSources() = runBlocking {
+        val earlierPage = syntheticPage(81)
+        val newPendingPage = syntheticPage(82)
+        val earlier = ScanHistoryEntry("earlier-history", 100L, "Earlier synthetic transcript",
+            sourcePages = listOf(earlierPage), title = "Earlier synthetic title")
+        seedHistorySession(listOf(earlier), earlier, listOf(newPendingPage))
+        recognition.action = { pages, _, _ ->
+            recognition.requestedPageIds = pages.map(CapturedPage::id)
+            recognition.requestedFilesExisted = pages.all { File(it.path).isFile }
+            "Latest synthetic transcript"
+        }
+        val vm = newViewModel()
+
+        vm.recognize()
+        val completed = awaitUi(vm) { !it.isRecognizing && !it.isSavingCapture &&
+            it.pages.isEmpty() && it.resultText == "Latest synthetic transcript" }
+        val persisted = SessionStore(context, directoryName).loadSession()
+
+        assertEquals(listOf(earlierPage.id, newPendingPage.id), persisted.history.flatMap { entry ->
+            entry.sourcePages.map(CapturedPage::id)
+        })
+        assertEquals(listOf(earlierPage.id), persisted.history.first().sourcePages.map(CapturedPage::id))
+        assertEquals(listOf(newPendingPage.id), persisted.history.last().sourcePages.map(CapturedPage::id))
+        assertEquals(listOf(newPendingPage.id), persisted.resultPages.map(CapturedPage::id))
+        assertEquals("Latest synthetic transcript", persisted.resultText)
+        assertEquals(fallbackTranscriptTitle("Latest synthetic transcript"), persisted.history.last().title)
+        assertTrue(File(earlierPage.path).isFile)
+        assertTrue(File(newPendingPage.path).isFile)
+        assertEquals(listOf(newPendingPage.id), completed.resultPages.map(CapturedPage::id))
+    }
+
+    @Test fun historicalRerecognitionUsesSelectedSourcesAndHintsWithoutChangingLatestOrSettings() = runBlocking {
+        val settings = ScanSettings(model = "gpt-6.1-sol", glossary = "saved synthetic glossary",
+            instructions = "saved synthetic guidance")
+        val earlierPage = syntheticPage(91)
+        val latestPage = syntheticPage(92)
+        val pendingPage = syntheticPage(93)
+        val earlier = ScanHistoryEntry("earlier-history", 100L, "Earlier synthetic transcript",
+            sourcePages = listOf(earlierPage), title = "Earlier synthetic title")
+        val latest = ScanHistoryEntry("latest-history", 200L, "Latest synthetic transcript",
+            sourcePages = listOf(latestPage), title = "Latest synthetic title")
+        seedHistorySession(listOf(earlier, latest), latest, listOf(pendingPage), settings)
+        recognition.action = { pages, requestSettings, delta ->
+            recognition.requestedPageIds = pages.map(CapturedPage::id)
+            recognition.requestedFilesExisted = pages.all { File(it.path).isFile }
+            recognition.requestedSettings = requestSettings
+            delta("partial synthetic revision")
+            "Revised earlier synthetic transcript"
+        }
+        val vm = newViewModel()
+        vm.openHistoryResult(earlier.id)
+        assertEquals(earlier.id, vm.ui.value.displayedResultId)
+        assertEquals(earlier.text, vm.ui.value.displayedResultText)
+        assertEquals("Latest synthetic transcript", vm.ui.value.resultText)
+
+        val hints = "Use this request-only synthetic hint."
+        vm.reRecognize(hints)
+        val revised = awaitUi(vm) { !it.isRecognizing && !it.isSavingCapture &&
+            it.history.firstOrNull { entry -> entry.id == earlier.id }?.text == "Revised earlier synthetic transcript" }
+
+        assertEquals(listOf(earlierPage.id), recognition.requestedPageIds)
+        assertTrue(recognition.requestedFilesExisted)
+        assertEquals(settings.copy(instructions = "saved synthetic guidance\n\n$hints"), recognition.requestedSettings)
+        assertEquals(listOf(pendingPage.id), revised.pages.map(CapturedPage::id))
+        assertEquals(listOf(earlierPage.id), revised.resultPages.map(CapturedPage::id))
+        assertEquals("Latest synthetic transcript", revised.resultText)
+        assertEquals(latest.id, revised.activeHistoryId)
+        assertEquals(earlier.id, revised.selectedHistoryId)
+        assertEquals(settings, SessionStore(context, directoryName).loadSettings())
+
+        recognition.action = { pages, requestSettings, delta ->
+            recognition.requestedPageIds = pages.map(CapturedPage::id)
+            recognition.requestedFilesExisted = pages.all { File(it.path).isFile }
+            recognition.requestedSettings = requestSettings
+            delta("unfinished synthetic revision")
+            throw IOException("synthetic provider failure")
+        }
+        vm.reRecognize("second request-only hint")
+        val failed = awaitUi(vm) { !it.isRecognizing && it.recognitionError.isNotBlank() }
+        assertEquals("Revised earlier synthetic transcript", failed.displayedResultText)
+        assertEquals("Latest synthetic transcript", failed.resultText)
+        assertEquals(listOf(pendingPage.id), failed.pages.map(CapturedPage::id))
+        assertEquals(listOf(earlierPage.id), failed.resultPages.map(CapturedPage::id))
+        assertTrue(File(earlierPage.path).isFile)
+        assertTrue(File(latestPage.path).isFile)
+        assertTrue(File(pendingPage.path).isFile)
+
+        vm.updateResultText("Edited earlier synthetic transcript")
+        val edited = awaitPersistedHistoryText(earlier.id, "Edited earlier synthetic transcript")
+        assertEquals("Latest synthetic transcript", edited.resultText)
+        assertEquals("Edited earlier synthetic transcript", edited.history.first { it.id == earlier.id }.text)
+        assertEquals(listOf(latestPage.id), edited.resultPages.map(CapturedPage::id))
+        assertEquals(settings, SessionStore(context, directoryName).loadSettings())
+    }
+
+    @Test fun historyRemovalDeletesOnlyThatEntrySourcesAndKeepsActiveResultOnRemoval() = runBlocking {
+        val earlierPage = syntheticPage(101)
+        val latestPage = syntheticPage(102)
+        val earlier = ScanHistoryEntry("earlier-history", 100L, "Earlier synthetic transcript",
+            sourcePages = listOf(earlierPage))
+        val latest = ScanHistoryEntry("latest-history", 200L, "Latest synthetic transcript",
+            sourcePages = listOf(latestPage))
+        seedHistorySession(listOf(earlier, latest), latest)
+        val vm = newViewModel()
+
+        vm.openHistory()
+        vm.removeHistoryEntry(earlier.id)
+        awaitUi(vm) { it.history.none { entry -> entry.id == earlier.id } }
+        assertFalse(File(earlierPage.path).exists())
+        assertTrue(File(latestPage.path).isFile)
+        assertEquals("Latest synthetic transcript", vm.ui.value.resultText)
+        assertEquals(latest.id, vm.ui.value.activeHistoryId)
+
+        vm.removeHistoryEntry(latest.id)
+        val activeRemoved = awaitUi(vm) { it.history.isEmpty() && it.activeHistoryId == null }
+        assertEquals("Latest synthetic transcript", activeRemoved.resultText)
+        assertEquals(listOf(latestPage.id), activeRemoved.resultPages.map(CapturedPage::id))
+        assertTrue("Removing the active history row must keep the current result source.", File(latestPage.path).isFile)
+        val persisted = SessionStore(context, directoryName).loadSession()
+        assertEquals("Latest synthetic transcript", persisted.resultText)
+        assertEquals(listOf(latestPage.id), persisted.resultPages.map(CapturedPage::id))
+        assertTrue(File(latestPage.path).isFile)
     }
 
     @Test fun lateRecognitionCompletionAfterNewScanCannotReplaceNewSessionText() = runBlocking {
@@ -443,15 +611,23 @@ class ViewModelRaceInstrumentedTest {
         vm.updateResultText("saved edit")
         awaitPersistedText("saved edit", vm)
 
-        val recreated = AppViewModel(application(), FakeMirrorSource(), FakeRecognitionSource(),
-            SessionStore(context, directoryName), autoConnect = false)
+        val recreated = track(AppViewModel(application(), FakeMirrorSource(), FakeRecognitionSource(),
+            SessionStore(context, directoryName), autoConnect = false))
         val restored = recreated.ui.value
         assertEquals(1, restored.pages.size)
         assertEquals("saved edit", restored.resultText)
         assertTrue(File(restored.pages.single().path).isFile)
     }
 
-    private fun newViewModel(): AppViewModel = AppViewModel(application(), mirror, recognition, store, autoConnect = false)
+    private fun newViewModel(): AppViewModel = track(
+        AppViewModel(application(), mirror, recognition, store, autoConnect = false))
+
+    private fun track(vm: AppViewModel): AppViewModel {
+        val key = "race-vm-${viewModelSequence++}"
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { viewModelStore.put(key, vm) }
+        ownedViewModels += vm
+        return vm
+    }
 
     private suspend fun connectAndSendFrame(vm: AppViewModel) {
         vm.reconnect()
@@ -500,7 +676,19 @@ class ViewModelRaceInstrumentedTest {
         return checkNotNull(saved) { "Expected the previous text and page reference to remain durable after cancellation." }
     }
 
-    private suspend fun awaitPersistedResultWithoutPages(text: String): SessionStore.SavedSession {
+    private suspend fun awaitPersistedHistoryText(id: String, text: String): SessionStore.SavedSession {
+        val saved = withTimeoutOrNull(5_000) {
+            while (true) {
+                val session = SessionStore(context, directoryName).loadSession()
+                if (session.history.any { it.id == id && it.text == text }) return@withTimeoutOrNull session
+                delay(20)
+            }
+            @Suppress("UNREACHABLE_CODE") null
+        }
+        return checkNotNull(saved) { "Synthetic history edit did not reach its isolated session store." }
+    }
+
+    private suspend fun awaitPersistedResultWithoutPendingPages(text: String): SessionStore.SavedSession {
         val saved = withTimeoutOrNull(5_000) {
             while (true) {
                 val session = SessionStore(context, directoryName).loadSession()
@@ -530,6 +718,23 @@ class ViewModelRaceInstrumentedTest {
         output.toByteArray()
     }
 
+    private fun syntheticPage(seed: Int): CapturedPage = store.savePage(
+        MirrorFrame(byteArrayOf(seed.toByte(), (seed + 1).toByte()), "image/png", 2, 3, seed.toLong()),
+        emptyList(),
+    )
+
+    private fun seedHistorySession(
+        entries: List<ScanHistoryEntry>,
+        active: ScanHistoryEntry,
+        pendingPages: List<CapturedPage> = emptyList(),
+        settings: ScanSettings = ScanSettings(),
+    ) {
+        store.saveSettings(settings)
+        store.saveSession(pendingPages, null, active.text, "synthetic-history-session", false,
+            historyState = SessionStore.HistoryState(entries, hasEverCaptured = true, activeHistoryId = active.id),
+            resultPages = active.sourcePages)
+    }
+
     private class FakeMirrorSource : MirrorSource {
         @Volatile var hosts: List<String> = listOf("192.168.1.20")
         val frames = MutableSharedFlow<MirrorFrame>(extraBufferCapacity = 2)
@@ -541,6 +746,7 @@ class ViewModelRaceInstrumentedTest {
         val calls = AtomicInteger()
         @Volatile var requestedPageIds: List<String> = emptyList()
         @Volatile var requestedFilesExisted = false
+        @Volatile var requestedSettings: ScanSettings? = null
         @Volatile var action: suspend (List<CapturedPage>, ScanSettings, (String) -> Unit) -> String =
             { _, _, delta -> delta("recognized draft"); "recognized text" }
         override fun hasApiKey() = false
@@ -555,6 +761,9 @@ class ViewModelRaceInstrumentedTest {
         override suspend fun listModels(provider: String) = listOf(ModelChoice("gpt-6.1-sol", "GPT 6.1 Sol"))
         override suspend fun recognize(pages: List<CapturedPage>, settings: ScanSettings, onDelta: (String) -> Unit): String {
             calls.incrementAndGet()
+            requestedPageIds = pages.map(CapturedPage::id)
+            requestedFilesExisted = pages.all { File(it.path).isFile }
+            requestedSettings = settings
             return action(pages, settings, onDelta)
         }
     }

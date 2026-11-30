@@ -12,14 +12,20 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
 import androidx.test.espresso.intent.Intents
@@ -120,7 +126,7 @@ class ScanUxRegressionTest {
         val originalIds = pages.map(CapturedPage::id)
 
         compose.waitUntil(10_000) { viewModel.ui.value.pages.map(CapturedPage::id) == originalIds }
-        val row = compose.onNodeWithTag("page_thumbnail_row").performScrollTo().assertExists()
+        val row = compose.onNodeWithTag("page_thumbnail_row").assertExists()
         compose.onNodeWithTag("scan_thumbnail_${originalIds.first()}").assertExists()
 
         repeat(4) {
@@ -144,9 +150,9 @@ class ScanUxRegressionTest {
         }
         compose.onNodeWithTag("scan_thumbnail_${originalIds.first()}").assertExists()
 
-        compose.onNodeWithContentDescription("Open page 1 preview").performTouchInput { click() }
+        compose.onNodeWithTag("scan_thumbnail_${originalIds.first()}").performTouchInput { click() }
         compose.waitUntil(5_000) { viewModel.ui.value.screen == AppScreen.PREVIEW }
-        compose.onNodeWithText("Back to scan").performClick()
+        compose.onNodeWithTag("back_to_scan").performClick()
         compose.waitUntil(5_000) { viewModel.ui.value.screen == AppScreen.SCAN }
 
         val rowBounds = compose.onNodeWithTag("page_thumbnail_row").fetchSemanticsNode().boundsInRoot
@@ -163,6 +169,9 @@ class ScanUxRegressionTest {
         assertEquals(expected, viewModel.ui.value.pages.map(CapturedPage::id))
 
         compose.onNodeWithTag("recognize_button").performClick()
+        compose.waitUntil(5_000) { viewModel.ui.value.screen == AppScreen.PREVIEW }
+        assertTrue("Next opens the review pager without running recognition.", recognition.receivedIds.isEmpty())
+        compose.onNodeWithTag("review_recognize").performClick()
         compose.waitUntil(10_000) { !viewModel.ui.value.isRecognizing }
         assertEquals("Recognition must receive the same persisted order as the scan.",
             expected, recognition.receivedIds)
@@ -190,6 +199,144 @@ class ScanUxRegressionTest {
     }
 
     @Test
+    fun nextOpensOrderedReviewWithoutRecognitionAndFitSwipeReturnsAfterZoomedPan() {
+        val testStore = newStore()
+        val pages = seedPages(testStore, count = 3, result = "previous saved text")
+        val recognition = TestRecognition()
+        recognition.action = { received, _, _ ->
+            recognition.receivedIds = received.map(CapturedPage::id)
+            "ordered synthetic result"
+        }
+        val viewModel = launch(testStore, recognition)
+
+        compose.onNodeWithTag("recognize_button").performClick()
+        compose.waitUntil(5_000) {
+            viewModel.ui.value.screen == AppScreen.PREVIEW && viewModel.ui.value.selectedPreviewId == pages.last().id
+        }
+        assertEquals("Next only opens review", 0, recognition.calls)
+        assertEquals("previous saved text", viewModel.ui.value.resultText)
+        assertEquals(pages.map(CapturedPage::id), testStore.loadSession().pages.map(CapturedPage::id))
+        compose.onNodeWithTag("review_page_count").assertContentDescriptionEquals("Page 3 of 3")
+        compose.onNodeWithTag("preview_zoom_in").assertDoesNotExist()
+        compose.onNodeWithTag("preview_zoom_out").assertDoesNotExist()
+        compose.onNodeWithTag("preview_zoom_reset").assertDoesNotExist()
+
+        val pager = compose.onNodeWithTag("gallery_review_pager")
+        pager.performTouchInput { swipeRight() }
+        compose.waitUntil(5_000) { viewModel.ui.value.selectedPreviewId == pages[1].id }
+        compose.onNodeWithTag("review_page_count").assertContentDescriptionEquals("Page 2 of 3")
+        pager.performTouchInput { swipeRight() }
+        compose.waitUntil(5_000) { viewModel.ui.value.selectedPreviewId == pages[0].id }
+        compose.onNodeWithTag("review_page_count").assertContentDescriptionEquals("Page 1 of 3")
+
+        val image = compose.onNodeWithTag("page_zoom_viewer")
+        image.performTouchInput {
+            val c = center
+            down(0, c - Offset(54f, 0f))
+            down(1, c + Offset(54f, 0f))
+            advanceEventTime(100)
+            moveTo(0, c - Offset(118f, 0f))
+            moveTo(1, c + Offset(118f, 0f))
+            advanceEventTime(100)
+            up(0)
+            up(1)
+        }
+        compose.waitUntil(5_000) {
+            runCatching {
+                image.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+                    .removePrefix("Zoom ").removeSuffix(" percent").toInt() > 100
+            }.getOrDefault(false)
+        }
+        val zoomAfterPinchOut = image.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+            .removePrefix("Zoom ").removeSuffix(" percent").toInt()
+        assertTrue("A real two-pointer pinch-out zooms the selected page.", zoomAfterPinchOut > 100)
+        image.performTouchInput {
+            val c = center
+            down(0, c - Offset(118f, 0f))
+            down(1, c + Offset(118f, 0f))
+            advanceEventTime(100)
+            moveTo(0, c - Offset(4f, 0f))
+            moveTo(1, c + Offset(4f, 0f))
+            advanceEventTime(100)
+            up(0)
+            up(1)
+        }
+        compose.waitUntil(5_000) {
+            runCatching {
+                image.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+                    .removePrefix("Zoom ").removeSuffix(" percent").toInt() < zoomAfterPinchOut
+            }.getOrDefault(false)
+        }
+        assertEquals(pages[0].id, viewModel.ui.value.selectedPreviewId)
+        compose.waitUntil(5_000) {
+            runCatching {
+                image.fetchSemanticsNode().config[SemanticsProperties.StateDescription] == "Zoom 100 percent"
+            }.getOrDefault(false)
+        }
+        image.performTouchInput { doubleClick() }
+        compose.waitUntil(5_000) {
+            runCatching {
+                assertEquals("Zoom 200 percent", image.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+            }.isSuccess
+        }
+        image.performTouchInput { swipeLeft() }
+        compose.waitForIdle()
+        assertEquals("A one-finger drag pans at zoom and does not change the selected page.",
+            pages[0].id, viewModel.ui.value.selectedPreviewId)
+        assertEquals("Zoom 200 percent", image.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+
+        image.performTouchInput { doubleClick() }
+        compose.waitUntil(5_000) {
+            runCatching { assertEquals("Zoom 100 percent", image.fetchSemanticsNode().config[SemanticsProperties.StateDescription]) }
+                .isSuccess
+        }
+        pager.performTouchInput { swipeLeft() }
+        compose.waitUntil(5_000) { viewModel.ui.value.selectedPreviewId == pages[1].id }
+
+        compose.onNodeWithTag("gallery_review_pager").performTouchInput { swipeRight() }
+        compose.waitUntil(5_000) { viewModel.ui.value.selectedPreviewId == pages[0].id }
+        compose.onNodeWithTag("review_recognize").performClick()
+        compose.waitUntil(10_000) { !viewModel.ui.value.isRecognizing && viewModel.ui.value.pages.isEmpty() }
+        assertEquals(1, recognition.calls)
+        assertEquals(pages.map(CapturedPage::id), recognition.receivedIds)
+        assertEquals("ordered synthetic result", testStore.loadSession().resultText)
+    }
+
+    @Test
+    fun deletingCurrentReviewPageKeepsNeighborAndDeletingLastReturnsToScan() {
+        val testStore = newStore()
+        val pages = seedPages(testStore, count = 2, result = "keep prior text")
+        val recognition = TestRecognition()
+        val viewModel = launch(testStore, recognition)
+
+        compose.onNodeWithTag("recognize_button").performClick()
+        compose.waitUntil(5_000) {
+            viewModel.ui.value.screen == AppScreen.PREVIEW && viewModel.ui.value.selectedPreviewId == pages.last().id
+        }
+        compose.onNodeWithTag("delete_review_page").performClick()
+        compose.waitUntil(5_000) { viewModel.ui.value.showDeletePageId == pages.last().id }
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitUntil(10_000) {
+            viewModel.ui.value.screen == AppScreen.PREVIEW &&
+                viewModel.ui.value.pages.map(CapturedPage::id) == listOf(pages.first().id) &&
+                viewModel.ui.value.selectedPreviewId == pages.first().id
+        }
+        assertEquals(listOf(pages.first().id), testStore.loadSession().pages.map(CapturedPage::id))
+        assertEquals("keep prior text", viewModel.ui.value.resultText)
+        assertEquals(0, recognition.calls)
+
+        compose.onNodeWithTag("delete_review_page").performClick()
+        compose.waitUntil(5_000) { viewModel.ui.value.showDeletePageId == pages.first().id }
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitUntil(10_000) {
+            viewModel.ui.value.screen == AppScreen.SCAN && viewModel.ui.value.pages.isEmpty()
+        }
+        assertTrue(testStore.loadSession().pages.isEmpty())
+        assertEquals("keep prior text", testStore.loadSession().resultText)
+        assertEquals(0, recognition.calls)
+    }
+
+    @Test
     fun clearPagesCancelPreservesSessionAndConfirmedClearKeepsResultAndSettings() {
         val testStore = newStore()
         val settings = ScanSettings(model = "fixture-vision", glossary = "synthetic glossary",
@@ -198,7 +345,7 @@ class ScanUxRegressionTest {
         val pages = seedPages(testStore, count = 2, result = "synthetic saved result")
         val viewModel = launch(testStore)
 
-        compose.onNodeWithTag("clear_pages").assertExists().performScrollTo().performClick()
+        compose.onNodeWithTag("clear_pages").assertExists().performClick()
         compose.waitUntil(5_000) { viewModel.ui.value.showDiscardDialog }
         compose.waitUntil(5_000) { runCatching { compose.onNodeWithText("Cancel").assertExists() }.isSuccess }
         compose.onNodeWithText("Cancel").performClick()
@@ -207,11 +354,11 @@ class ScanUxRegressionTest {
         assertEquals("synthetic saved result", viewModel.ui.value.resultText)
         assertEquals(settings, testStore.loadSettings())
 
-        compose.onNodeWithTag("clear_pages").performScrollTo().performClick()
+        compose.onNodeWithTag("clear_pages").performClick()
         compose.waitUntil(5_000) { viewModel.ui.value.showDiscardDialog }
         val clearActions = compose.onAllNodesWithText("Clear pages")
-        assertEquals(2, clearActions.fetchSemanticsNodes().size)
-        clearActions[1].performClick()
+        assertEquals(1, clearActions.fetchSemanticsNodes().size)
+        clearActions[0].performClick()
         compose.waitUntil(10_000) { !viewModel.ui.value.isSavingCapture && viewModel.ui.value.pages.isEmpty() }
         compose.waitUntil(10_000) { testStore.loadSession().pages.isEmpty() }
         assertEquals("synthetic saved result", viewModel.ui.value.resultText)
@@ -221,7 +368,7 @@ class ScanUxRegressionTest {
     }
 
     @Test
-    fun recognitionKeepsPriorTextVisibleAndNeverRendersIntermediateDeltas() {
+    fun recognitionKeepsPriorTextHiddenBehindProgressAndNeverRendersIntermediateDeltas() {
         val testStore = newStore()
         seedPages(testStore, count = 1, result = "prior synthetic text")
         val recognition = TestRecognition(hasConfiguredApiKey = true)
@@ -236,15 +383,20 @@ class ScanUxRegressionTest {
         val viewModel = launch(testStore, recognition)
 
         compose.onNodeWithTag("recognize_button").performClick()
+        compose.waitUntil(5_000) { viewModel.ui.value.screen == AppScreen.PREVIEW }
+        assertTrue(recognition.receivedIds.isEmpty())
+        compose.onNodeWithTag("review_recognize").performClick()
         compose.waitUntil(10_000) { entered.isCompleted && viewModel.ui.value.isRecognizing }
-        compose.onNodeWithTag("recognition_result_text").assertTextContains("prior synthetic text")
         compose.onNodeWithTag("recognition_progress").assertExists()
+        compose.onNodeWithTag("recognition_result_text").assertDoesNotExist()
+        compose.onNodeWithText("prior synthetic text").assertDoesNotExist()
         compose.onNodeWithText("PRIVATE_INTERMEDIATE_FIXTURE_DELTA").assertDoesNotExist()
         compose.onNodeWithText("Recognizing again sends these pages to the selected provider.").assertDoesNotExist()
         assertEquals("prior synthetic text", viewModel.ui.value.resultText)
 
         release.complete("final synthetic text")
         compose.waitUntil(10_000) { !viewModel.ui.value.isRecognizing && viewModel.ui.value.resultText == "final synthetic text" }
+        compose.waitUntil(5_000) { viewModel.ui.value.screen == AppScreen.RESULT }
         compose.onNodeWithTag("recognition_result_text").assertTextContains("final synthetic text")
         compose.onNodeWithText("PRIVATE_INTERMEDIATE_FIXTURE_DELTA").assertDoesNotExist()
         compose.onNodeWithTag("recognition_progress").assertDoesNotExist()
@@ -264,14 +416,18 @@ class ScanUxRegressionTest {
         val viewModel = launch(testStore, recognition)
 
         compose.onNodeWithTag("recognize_button").performClick()
+        compose.waitUntil(5_000) { viewModel.ui.value.screen == AppScreen.PREVIEW }
+        assertTrue(recognition.receivedIds.isEmpty())
+        compose.onNodeWithTag("review_recognize").performClick()
         compose.waitUntil(10_000) { entered.isCompleted && viewModel.ui.value.isRecognizing }
-        compose.onNodeWithTag("recognition_result_text").assertTextContains("prior text survives cancellation")
+        compose.onNodeWithTag("recognition_result_text").assertDoesNotExist()
+        compose.onNodeWithTag("recognition_progress").assertExists()
+        compose.onNodeWithTag("recognition_cancel").performClick()
         compose.onNodeWithText("CANCELLED_INTERMEDIATE_FIXTURE").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Cancel recognition").performClick()
         compose.waitUntil(10_000) { !viewModel.ui.value.isRecognizing }
 
         assertEquals("prior text survives cancellation", viewModel.ui.value.resultText)
-        compose.onNodeWithTag("recognition_result_text").assertTextContains("prior text survives cancellation")
+        compose.onNodeWithTag("recognition_result_text").assertDoesNotExist()
         compose.onNodeWithText("CANCELLED_INTERMEDIATE_FIXTURE").assertDoesNotExist()
     }
 
@@ -303,7 +459,7 @@ class ScanUxRegressionTest {
         intentsStarted = true
         intending(hasAction(Intent.ACTION_CHOOSER)).respondWith(
             android.app.Instrumentation.ActivityResult(Activity.RESULT_CANCELED, Intent()))
-        compose.onNodeWithContentDescription("Open page 1 preview").performClick()
+        compose.onNodeWithTag("scan_thumbnail_${page.id}").performTouchInput { click() }
         compose.waitUntil(5_000) { viewModel.ui.value.screen == AppScreen.PREVIEW }
         compose.onNodeWithTag("share_page_original").performClick()
         compose.waitUntil(10_000) { getIntents().any { it.action == Intent.ACTION_CHOOSER } }
@@ -436,6 +592,7 @@ class ScanUxRegressionTest {
 
     private class TestRecognition(private val hasConfiguredApiKey: Boolean = false) : RecognitionSource {
         @Volatile var receivedIds: List<String> = emptyList()
+        @Volatile var calls = 0
         var action: suspend (List<CapturedPage>, ScanSettings, (String) -> Unit) -> String =
             { _, _, _ -> "synthetic recognition result" }
 
@@ -451,6 +608,9 @@ class ScanUxRegressionTest {
             pages: List<CapturedPage>,
             settings: ScanSettings,
             onDelta: (String) -> Unit,
-        ): String = action(pages, settings, onDelta)
+        ): String {
+            calls += 1
+            return action(pages, settings, onDelta)
+        }
     }
 }

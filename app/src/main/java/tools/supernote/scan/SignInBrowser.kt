@@ -15,7 +15,7 @@ import kotlin.coroutines.resume
 
 /** Use a browser-owned Custom Tab and its foreground lifecycle instead of a dataSync service. */
 internal object SignInBrowser {
-    suspend fun launch(activity: Activity, uri: Uri, stillRequested: () -> Boolean) {
+    suspend fun launch(activity: Activity, uri: Uri, beforeLaunch: () -> Unit, stillRequested: () -> Boolean) {
         require(uri.scheme == "https" && uri.host == "auth.openai.com" && uri.userInfo == null &&
             uri.port in listOf(-1, 443)) { "The sign-in address could not be verified." }
         val context = activity.applicationContext
@@ -44,6 +44,7 @@ internal object SignInBrowser {
                 }
             } ?: error("Could not open the sign-in tab. Try again or use an API key.")
             if (stillRequested()) {
+                beforeLaunch()
                 CustomTabsIntent.Builder(session)
                     .setShowTitle(true)
                     .build()

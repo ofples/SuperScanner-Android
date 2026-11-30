@@ -1,6 +1,9 @@
 package tools.supernote.scan
 
 const val MAX_RECOGNITION_PROMPT_CHARS = 12_000
+const val MAX_GLOSSARY_CHARS = 100_000
+const val MAX_ADDITIONAL_GUIDANCE_CHARS = 8_000
+internal const val MAX_TRANSCRIPT_TITLE_CHARS = 120
 
 const val DEFAULT_RECOGNITION_PROMPT = """You are transcribing handwritten notes from one or more Supernote page images. Transcribe every page in the supplied image order. Use the images as the source of truth. Preserve all legible content, original wording, spelling, punctuation, script, diacritics, and reading order. Ignore device controls, status icons, and page navigation. Do not infer text outside the visible note, summarize, translate, correct grammar, or invent missing words.
 
@@ -37,3 +40,15 @@ data class ScanSettings(
 )
 
 data class ModelChoice(val id: String, val name: String)
+
+internal fun fallbackTranscriptTitle(text: String): String = text.lineSequence()
+    .map { it.trim().trimStart('#', '>', '-', '*', ' ') }
+    .firstOrNull { line -> line.any(Char::isLetterOrDigit) }
+    ?.let(::boundedTranscriptTitle) ?: "Recognized text"
+
+internal fun boundedTranscriptTitle(title: String): String = title.lineSequence()
+    .map(String::trim)
+    .firstOrNull(String::isNotBlank)
+    .orEmpty()
+    .take(MAX_TRANSCRIPT_TITLE_CHARS)
+    .trimEnd { it.isWhitespace() || it.isHighSurrogate() }

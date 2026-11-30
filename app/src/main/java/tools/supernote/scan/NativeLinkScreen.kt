@@ -68,6 +68,7 @@ internal fun NativeLinkScreen(vm: NativeLinkViewModel) {
     }
     var keyboardField by remember { mutableStateOf<KeyboardBufferEditText?>(null) }
     var selectedPane by remember { mutableStateOf("clipboard") }
+    var showLinkSafetyHelp by remember { mutableStateOf(false) }
     DisposableEffect(view) {
         val observer = view.viewTreeObserver
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus -> windowFocused = hasFocus }
@@ -102,9 +103,14 @@ internal fun NativeLinkScreen(vm: NativeLinkViewModel) {
             .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-            Text("Experimental native Link. Clipboard and keyboard data travel as plaintext over Wi-Fi. Don’t send sensitive text; check each action on Supernote.",
-                Modifier.fillMaxWidth().padding(14.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Connection", Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = { showLinkSafetyHelp = true },
+                modifier = Modifier.size(48.dp)
+                    .semantics { contentDescription = "Supernote Linking safety information" }
+                    .testTag("native_link_safety_help")) { Text("?") }
         }
 
         if (state.isPaired) {
@@ -211,6 +217,15 @@ internal fun NativeLinkScreen(vm: NativeLinkViewModel) {
             modifier = Modifier.semantics { contentDescription = state.message }.testTag("native_message"))
         Spacer(Modifier.height(8.dp))
     }
+    if (showLinkSafetyHelp) AlertDialog(
+        onDismissRequest = { showLinkSafetyHelp = false },
+        title = { Text("About Supernote Linking") },
+        text = { Text("Native Linking is experimental. Clipboard and keyboard data travel as plaintext over Wi-Fi. Pairing does not encrypt traffic or authenticate individual input packets. Don’t send sensitive text, and check each action on Supernote.") },
+        confirmButton = {
+            TextButton(onClick = { showLinkSafetyHelp = false },
+                modifier = Modifier.testTag("native_link_safety_done")) { Text("Done") }
+        },
+    )
 }
 
 @Composable

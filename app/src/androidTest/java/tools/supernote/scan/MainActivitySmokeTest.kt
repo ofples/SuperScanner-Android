@@ -3,6 +3,8 @@ package tools.supernote.scan
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import android.content.ComponentName
 import org.junit.Assert.assertEquals
@@ -39,6 +41,11 @@ class MainActivitySmokeTest {
         assertEquals("com.yukti.superscanner", sampleActivity.packageName)
         assertEquals(false, sampleActivity.exported)
         compose.onNodeWithTag("snap_button").assertIsNotEnabled()
+        compose.onNodeWithTag("scan_overflow").assertExists().performClick()
+        compose.onNodeWithTag("open_native_link").assertExists()
         compose.onNodeWithTag("open_settings").assertExists()
+        compose.onNodeWithTag("history_button").assertExists().performClick()
+        compose.onNodeWithTag("history_screen").assertExists()
+        compose.onNodeWithTag("history_back").performClick()
     }
 }

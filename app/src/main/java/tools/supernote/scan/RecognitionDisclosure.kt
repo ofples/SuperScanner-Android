@@ -12,6 +12,6 @@ internal class RecognitionDisclosure(context: Context, preferencesName: String =
     fun dismissPlanWelcome() = preferences.edit().putBoolean("plan_welcome_seen", true).apply()
 
     private companion object {
-        const val CURRENT_VERSION = 1
+        const val CURRENT_VERSION = 2
     }
 }

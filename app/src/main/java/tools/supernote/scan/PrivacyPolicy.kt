@@ -27,12 +27,14 @@ internal fun PrivacyPolicyDialog(onClose: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 PolicySection("On your phone",
-                    "SuperScanner stores captures, editable text and settings on this device. " +
+                    "SuperScanner stores live captures and a private history of completed transcripts and their source pages on this device. " +
+                        "You can remove history entries individually; clearing scan pages keeps the current result and transcript history. " +
                         "Your API key and ChatGPT connection are protected by Android Keystore. " +
                         "There are no ads, analytics or SuperScanner cloud accounts.")
                 PolicySection("Recognition",
                     "When you choose to recognize, SuperScanner sends the selected images and your recognition instructions " +
-                        "to OpenAI over HTTPS. OpenAI applies its own data and retention policies. " +
+                        "to OpenAI over HTTPS. After a new scan is saved, a short excerpt of the transcript may be sent to OpenAI to suggest its title. " +
+                        "OpenAI applies its own data and retention policies. " +
                         "Capture, viewing, export and the sample scan do not require OpenAI.")
                 PolicySection("ChatGPT sign-in",
                     "The browser handles sign-in with OpenAI. With your permission, eligible requests use your ChatGPT plan. " +

@@ -17,6 +17,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -74,8 +75,22 @@ class NativeLinkWorkflowInstrumentedTest {
     }
 
     @Test
+    fun linkSafetyHelpStatesPlaintextTransportLimits() {
+        openOverflowAction("open_native_link")
+        compose.onNodeWithContentDescription("Supernote Linking safety information")
+            .assertExists().performClick()
+        compose.onNodeWithText("About Supernote Linking").assertExists()
+        compose.onNodeWithText("data travel as plaintext over Wi-Fi.", substring = true).assertExists()
+        compose.onNodeWithText("Pairing does not encrypt traffic or authenticate individual input packets.",
+            substring = true).assertExists()
+        compose.onNodeWithText("Don’t send sensitive text", substring = true).assertExists()
+        compose.onNodeWithTag("native_link_safety_done").performClick()
+        compose.onNodeWithText("About Supernote Linking").assertDoesNotExist()
+    }
+
+    @Test
     fun discoveryAndPairShowCodeBeforeRequestThenClipboardActionsRemainExplicit() {
-        compose.onNodeWithTag("open_native_link").performClick()
+        openOverflowAction("open_native_link")
         compose.waitUntil(5_000) { source.discoveries.get() == 1 && linkVm.ui.value.devices.isNotEmpty() }
         assertEquals(0, source.attempt.awaitCalls.get())
         val clipboard = compose.activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -146,7 +161,7 @@ class NativeLinkWorkflowInstrumentedTest {
     fun cancelledPairCannotAcceptLateSession() {
         val lateResult = CompletableDeferred<NativePairOutcome>()
         source.attempt.result = lateResult
-        compose.onNodeWithTag("open_native_link").performClick()
+        openOverflowAction("open_native_link")
         compose.waitUntil(5_000) { source.discoveries.get() == 1 && linkVm.ui.value.devices.isNotEmpty() }
         tap("native_pair")
         compose.waitUntil(5_000) { linkVm.ui.value.comparisonCode == FakeNativeLinkSource.CODE && source.attempt.awaitCalls.get() == 1 }
@@ -161,7 +176,7 @@ class NativeLinkWorkflowInstrumentedTest {
 
     @Test
     fun leavingClipboardReceiveDoesNotCopyLateResult() {
-        compose.onNodeWithTag("open_native_link").performClick()
+        openOverflowAction("open_native_link")
         compose.waitUntil(5_000) { linkVm.ui.value.devices.isNotEmpty() }
         tap("native_pair")
         compose.waitUntil(5_000) { linkVm.ui.value.isPaired }
@@ -186,7 +201,7 @@ class NativeLinkWorkflowInstrumentedTest {
 
     @Test
     fun cancelClipboardReceiveKeepsDraftAndPhoneClipboardUntouched() {
-        compose.onNodeWithTag("open_native_link").performClick()
+        openOverflowAction("open_native_link")
         compose.waitUntil(5_000) { linkVm.ui.value.devices.isNotEmpty() }
         tap("native_pair")
         compose.waitUntil(5_000) { linkVm.ui.value.isPaired }
@@ -493,7 +508,7 @@ class NativeLinkWorkflowInstrumentedTest {
     }
 
     private fun openPairedKeyboard() {
-        compose.onNodeWithTag("open_native_link").performClick()
+        openOverflowAction("open_native_link")
         compose.waitUntil(5_000) { linkVm.ui.value.devices.isNotEmpty() }
         tap("native_pair")
         compose.waitUntil(5_000) { linkVm.ui.value.isPaired }
@@ -503,6 +518,11 @@ class NativeLinkWorkflowInstrumentedTest {
             linkVm.ui.value.keyboardStarted && linkVm.ui.value.keyboardVisibility == NativeKeyboardVisibility.VISIBLE &&
                 linkVm.ui.value.operation == NativeLinkOperation.NONE
         }
+    }
+
+    private fun openOverflowAction(tag: String) {
+        compose.onNodeWithTag("scan_overflow").performClick()
+        compose.onNodeWithTag(tag).performClick()
     }
 
     private fun tap(tag: String) = compose.onNodeWithTag(tag).performScrollTo().performClick()

@@ -1,6 +1,8 @@
 package tools.supernote.scan
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
@@ -12,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class RecognitionClientTest {
@@ -63,6 +66,34 @@ class RecognitionClientTest {
             assertEquals(apiPrompt, chatPrompt)
             assertFalse(chatPayload.has("max_output_tokens"))
 
+            val longGlossary = "ā".repeat(42_803) + "END"
+            assertEquals(42_806, longGlossary.length)
+            val longSettings = settings.copy(glossary = longGlossary)
+            val callsBeforeLongGlossary = transport.streamCalls
+            client.recognize(pages, longSettings) { }
+            assertEquals(callsBeforeLongGlossary + 1, transport.streamCalls)
+            val longApiContent = transport.requestJson?.getJSONArray("input")?.getJSONObject(0)?.getJSONArray("content")
+            val longApiPrompt = longApiContent?.getJSONObject(0)?.getString("text").orEmpty()
+            assertTrue("Unicode glossary entries beyond 20,000 characters must survive unchanged.",
+                longApiPrompt.contains(longGlossary))
+            assertTrue(longApiPrompt.indexOf("END") > 20_000)
+            val longChatPayload = client.buildResponsesPayload(pages,
+                longSettings.copy(provider = "chatgpt"), apiProvider = false)
+            val longChatPrompt = longChatPayload.getJSONArray("input").getJSONObject(0).getJSONArray("content")
+                .getJSONObject(0).getString("text")
+            assertTrue(longChatPrompt.contains(longGlossary))
+
+            val callsBeforeOversize = transport.streamCalls
+            val oversizedGlossary = runCatching {
+                client.recognize(pages, settings.copy(glossary = "g".repeat(MAX_GLOSSARY_CHARS + 1))) { }
+            }.exceptionOrNull()
+            assertTrue(oversizedGlossary?.message?.contains("Nothing was truncated") == true)
+            val oversizedGuidance = runCatching {
+                client.recognize(pages, settings.copy(instructions = "i".repeat(MAX_ADDITIONAL_GUIDANCE_CHARS + 1))) { }
+            }.exceptionOrNull()
+            assertTrue(oversizedGuidance?.message?.contains("Nothing was truncated") == true)
+            assertEquals("Oversized context must fail before any model request.", callsBeforeOversize, transport.streamCalls)
+
             val oversized = runCatching {
                 client.buildResponsesPayload(pages, settings.copy(prompt = "x".repeat(MAX_RECOGNITION_PROMPT_CHARS + 1)), true)
             }.exceptionOrNull()
@@ -95,16 +126,59 @@ class RecognitionClientTest {
         }
     }
 
+    @Test fun titleRequestUsesOnlyBoundedTranscriptAndReturnsNoTitleOnRefusalOrFailure() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val scopedName = "scan-title-test-${UUID.randomUUID()}"
+        val scopedContext = SyntheticPreferencesContext(context, scopedName)
+        try {
+            val transport = TitleTransport()
+            val client = RecognitionClient(scopedContext, transport)
+            client.setApiKey("sk-synthetic-title-test")
+            val transcript = "Synthetic transcript excerpt. ".repeat(240)
+
+            assertEquals("Synthetic notebook title", client.generateTitle(transcript, "api"))
+            assertEquals("https://api.openai.com/v1/responses", transport.url)
+            assertEquals("Bearer sk-synthetic-title-test", transport.headers["Authorization"])
+            val payload = requireNotNull(transport.requestJson)
+            assertEquals("gpt-6-luna", payload.getString("model"))
+            assertEquals(false, payload.getBoolean("store"))
+            assertEquals(true, payload.getBoolean("stream"))
+            assertEquals(48, payload.getInt("max_output_tokens"))
+            assertEquals("none", payload.getJSONObject("reasoning").getString("effort"))
+            val input = payload.getJSONArray("input")
+            assertEquals(1, input.length())
+            val content = input.getJSONObject(0).getJSONArray("content")
+            assertEquals(1, content.length())
+            assertEquals("input_text", content.getJSONObject(0).getString("type"))
+            assertEquals(transcript.take(4_000).trim(), content.getJSONObject(0).getString("text"))
+            assertFalse(content.getJSONObject(0).has("image_url"))
+            assertFalse(payload.has("background"))
+
+            listOf(TitleStream.REFUSAL, TitleStream.FAILURE, TitleStream.MISSING_TERMINAL).forEach { mode ->
+                val failingTransport = TitleTransport(mode)
+                val failingClient = RecognitionClient(scopedContext, failingTransport)
+                failingClient.setApiKey("sk-synthetic-title-test")
+                assertEquals("A failed optional title must not produce partial text for $mode.", null,
+                    failingClient.generateTitle("Synthetic source text for fallback.", "api"))
+                assertEquals("https://api.openai.com/v1/responses", failingTransport.url)
+            }
+        } finally {
+            scopedContext.deleteSyntheticPreferences()
+        }
+    }
+
     private class CapturingTransport(private val emitCompletion: Boolean = true) : RecognitionTransport {
         var url = ""
         var headers = emptyMap<String, String>()
         var requestJson: JSONObject? = null
         var completed = false
+        var streamCalls = 0
 
         override suspend fun request(url: String, method: String, headers: Map<String, String>, body: String?): WireReply =
             WireReply(200, "{}")
 
         override suspend fun stream(url: String, headers: Map<String, String>, body: String, onEvent: (JSONObject) -> Unit) {
+            streamCalls++
             this.url = url
             this.headers = headers
             requestJson = JSONObject(body)
@@ -117,6 +191,57 @@ class RecognitionClientTest {
                     .put("status", "completed").put("output", output)))
                 completed = true
             }
+        }
+    }
+
+    private enum class TitleStream { COMPLETED, REFUSAL, FAILURE, MISSING_TERMINAL }
+
+    private class TitleTransport(private val mode: TitleStream = TitleStream.COMPLETED) : RecognitionTransport {
+        var url = ""
+        var headers = emptyMap<String, String>()
+        var requestJson: JSONObject? = null
+
+        override suspend fun request(url: String, method: String, headers: Map<String, String>, body: String?) =
+            WireReply(200, "{}")
+
+        override suspend fun stream(url: String, headers: Map<String, String>, body: String,
+                                    onEvent: (JSONObject) -> Unit) {
+            this.url = url
+            this.headers = headers
+            requestJson = JSONObject(body)
+            when (mode) {
+                TitleStream.COMPLETED -> onEvent(titleCompletedEvent("Synthetic notebook title"))
+                TitleStream.REFUSAL -> {
+                    onEvent(JSONObject().put("type", "response.refusal.done"))
+                    onEvent(titleCompletedEvent("", refusal = true))
+                }
+                TitleStream.FAILURE -> onEvent(JSONObject().put("type", "response.failed")
+                    .put("response", JSONObject().put("error", JSONObject().put("code", "synthetic_failure"))))
+                TitleStream.MISSING_TERMINAL -> onEvent(JSONObject().put("type", "response.output_text.delta")
+                    .put("delta", "partial synthetic title"))
+            }
+        }
+
+        private fun titleCompletedEvent(title: String, refusal: Boolean = false): JSONObject {
+            val content = if (refusal) JSONArray().put(JSONObject().put("type", "refusal")
+                .put("refusal", "Synthetic refusal")) else JSONArray()
+                .put(JSONObject().put("type", "output_text").put("text", title))
+            val output = JSONArray().put(JSONObject().put("type", "message").put("content", content))
+            return JSONObject().put("type", "response.completed").put("response", JSONObject()
+                .put("status", "completed").put("output", output))
+        }
+    }
+
+    private class SyntheticPreferencesContext(base: Context, private val prefix: String) :
+        ContextWrapper(base.applicationContext) {
+        private val delegate = base.applicationContext
+
+        override fun getApplicationContext(): Context = this
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+            delegate.getSharedPreferences("$prefix-$name", mode)
+
+        fun deleteSyntheticPreferences() {
+            delegate.deleteSharedPreferences("$prefix-scan_credentials_v1")
         }
     }
 }

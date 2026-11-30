@@ -15,6 +15,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.json.JSONObject
+import org.junit.Assert.assertFalse
 
 @RunWith(AndroidJUnit4::class)
 class SessionStoreInstrumentedTest {
@@ -140,6 +141,96 @@ class SessionStoreInstrumentedTest {
         assertEquals(0, JSONObject(sessionFile.readText()).optJSONArray("pendingDeleteFiles")?.length() ?: 0)
     }
 
+    @Test fun latestAndHistoricalSourcePagesSurviveReloadAndOmittedSourceSave() {
+        val earlier = syntheticPage(11)
+        val latest = syntheticPage(22)
+        val history = listOf(
+            ScanHistoryEntry("history-earlier", 100L, "Earlier synthetic text", sourcePages = listOf(earlier)),
+            ScanHistoryEntry("history-latest", 200L, "Latest synthetic text", sourcePages = listOf(latest)),
+        )
+        val historyState = SessionStore.HistoryState(history, hasEverCaptured = true,
+            activeHistoryId = "history-latest")
+        store.saveSession(emptyList(), null, "Latest synthetic text", "history-session", false,
+            historyState = historyState, resultPages = listOf(latest))
+
+        val reloadedStore = SessionStore(context, directoryName)
+        val loaded = reloadedStore.loadSession()
+        assertEquals(emptyList<CapturedPage>(), loaded.pages)
+        assertEquals(listOf(latest.id), loaded.resultPages.map(CapturedPage::id))
+        assertEquals(listOf("history-earlier", "history-latest"), loaded.history.map(ScanHistoryEntry::id))
+        assertEquals(listOf(earlier.id), loaded.history.first().sourcePages.map(CapturedPage::id))
+        assertEquals(listOf(latest.id), loaded.history.last().sourcePages.map(CapturedPage::id))
+        assertTrue(File(earlier.path).isFile)
+        assertTrue(File(latest.path).isFile)
+
+        // A routine save that omits resultPages must keep the latest source manifest.
+        reloadedStore.saveSession(emptyList(), null, "Latest synthetic text edited", "history-session", false,
+            historyState = historyState)
+        val afterOmittedSourceSave = SessionStore(context, directoryName).loadSession()
+        assertEquals(listOf(latest.id), afterOmittedSourceSave.resultPages.map(CapturedPage::id))
+        assertTrue(File(earlier.path).isFile)
+        assertTrue(File(latest.path).isFile)
+    }
+
+    @Test fun removingHistoricalEntryRetiresOnlyItsSourceAfterMetadataCommit() {
+        val earlier = syntheticPage(31)
+        val latest = syntheticPage(41)
+        val history = listOf(
+            ScanHistoryEntry("history-remove", 100L, "Earlier synthetic text", sourcePages = listOf(earlier)),
+            ScanHistoryEntry("history-active", 200L, "Latest synthetic text", sourcePages = listOf(latest)),
+        )
+        store.saveSession(emptyList(), null, "Latest synthetic text", "history-session", false,
+            historyState = SessionStore.HistoryState(history, true, "history-active"),
+            resultPages = listOf(latest))
+
+        val cleanupPending = store.saveSessionAndRetirePages(emptyList(), null, "Latest synthetic text",
+            "history-session", false, retiredPages = listOf(earlier),
+            historyState = SessionStore.HistoryState(listOf(history.last()), true, "history-active"),
+            resultPages = listOf(latest))
+
+        assertFalse("Successful removal should finish deleting the retired fixture image.", cleanupPending)
+        assertFalse(File(earlier.path).exists())
+        assertTrue(File(latest.path).isFile)
+        val loaded = SessionStore(context, directoryName).loadSession()
+        assertEquals("Latest synthetic text", loaded.resultText)
+        assertEquals(listOf("history-active"), loaded.history.map(ScanHistoryEntry::id))
+        assertEquals(listOf(latest.id), loaded.resultPages.map(CapturedPage::id))
+    }
+
+    @Test fun historySourceIsNotRetiredWhenItsMetadataCommitFails() {
+        val earlier = syntheticPage(51)
+        val latest = syntheticPage(61)
+        val originalHistory = listOf(
+            ScanHistoryEntry("history-earlier", 100L, "Earlier synthetic text", sourcePages = listOf(earlier)),
+            ScanHistoryEntry("history-active", 200L, "Latest synthetic text", sourcePages = listOf(latest)),
+        )
+        store.saveSession(emptyList(), null, "Latest synthetic text", "history-session", false,
+            historyState = SessionStore.HistoryState(originalHistory, true, "history-active"),
+            resultPages = listOf(latest))
+        val movedRoot = File(context.filesDir, "$directoryName-history-commit-failure")
+        assertTrue(root.renameTo(movedRoot))
+        root.writeText("synthetic commit blocker")
+        try {
+            val failed = runCatching {
+                store.saveSessionAndRetirePages(emptyList(), null, "Latest synthetic text", "history-session",
+                    false, retiredPages = listOf(earlier),
+                    historyState = SessionStore.HistoryState(listOf(originalHistory.last()), true, "history-active"),
+                    resultPages = listOf(latest))
+            }
+            assertTrue("The metadata commit must fail before any history source is retired.", failed.isFailure)
+            assertTrue(File(movedRoot, "pages/${File(earlier.path).name}").isFile)
+            assertTrue(File(movedRoot, "pages/${File(latest.path).name}").isFile)
+        } finally {
+            assertTrue(root.delete())
+            assertTrue(movedRoot.renameTo(root))
+        }
+
+        val restored = SessionStore(context, directoryName).loadSession()
+        assertEquals(listOf("history-earlier", "history-active"), restored.history.map(ScanHistoryEntry::id))
+        assertTrue(File(earlier.path).isFile)
+        assertTrue(File(latest.path).isFile)
+    }
+
     @Test fun settingsDoNotContainOrChangeWhenCallerDoesNotSaveThem() {
         val saved = ScanSettings(model = "gpt-6-luna", glossary = "word",
             instructions = "existing additional guidance", prompt = "Custom base prompt.")
@@ -171,4 +262,9 @@ class SessionStoreInstrumentedTest {
     private fun assertFalseContains(value: String, text: String) {
         assertTrue("Expected settings not to contain credential marker", !value.contains(text))
     }
+
+    private fun syntheticPage(seed: Int): CapturedPage = store.savePage(
+        MirrorFrame(byteArrayOf(seed.toByte(), (seed + 1).toByte()), "image/png", 2, 3, seed.toLong()),
+        emptyList(),
+    )
 }

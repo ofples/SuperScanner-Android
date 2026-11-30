@@ -72,8 +72,13 @@ class ScannerWorkflowTest {
 
     @After
     fun closeFixtureAndViewModel() {
+        if (::vm.isInitialized) {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                vm.pauseMirror()
+                compose.activity.viewModelStore.clear()
+            }
+        }
         if (::mirror.isInitialized) mirror.disconnect()
-        compose.activity.runOnUiThread { compose.activity.viewModelStore.clear() }
         runCatching { Intents.release() }
     }
 
@@ -114,6 +119,9 @@ class ScannerWorkflowTest {
         assertTrue(vm.ui.value.pages.single().path.contains(storeName))
 
         compose.onNodeWithTag("recognize_button").performClick()
+        compose.waitUntil(5_000) { vm.ui.value.screen == AppScreen.PREVIEW }
+        assertEquals("Next opens review without requesting recognition", 0, recognition.recognitionCalls.get())
+        compose.onNodeWithTag("review_recognize").performClick()
         compose.waitUntil(10_000) { !vm.ui.value.isRecognizing && vm.ui.value.resultText == FixtureRecognition.RESULT }
         compose.onNodeWithContentDescription("Editable recognized text").assertExists()
         captureEvidence("result-synthetic-recognition")
@@ -170,7 +178,10 @@ class ScannerWorkflowTest {
         compose.waitUntil(10_000) { vm.ui.value.canSnap }
         compose.onNodeWithTag("snap_button").performClick()
         compose.waitUntil(10_000) { store.loadSession().pages.size == 1 }
-        compose.onNodeWithTag("recognize_button").performScrollTo().performClick()
+        compose.onNodeWithTag("recognize_button").performClick()
+        compose.waitUntil(5_000) { vm.ui.value.screen == AppScreen.PREVIEW }
+        assertEquals("Opening the review pager must not make an OCR request", 0, recognition.recognitionCalls.get())
+        compose.onNodeWithTag("review_recognize").performClick()
         compose.onNodeWithTag("recognition_disclosure_continue").assertExists()
         assertEquals("No recognition request may start before consent", 0, recognition.recognitionCalls.get())
         assertEquals(1, store.loadSession().pages.size)
@@ -180,7 +191,7 @@ class ScannerWorkflowTest {
         assertEquals(0, recognition.recognitionCalls.get())
         assertEquals(1, store.loadSession().pages.size)
 
-        compose.onNodeWithTag("recognize_button").performScrollTo().performClick()
+        compose.onNodeWithTag("review_recognize").performClick()
         compose.onNodeWithTag("recognition_disclosure_continue").performClick()
         val expected = SampleNotes.pages.first().transcript
         compose.waitUntil(10_000) {

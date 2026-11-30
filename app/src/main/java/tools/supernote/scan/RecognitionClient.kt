@@ -1,24 +1,31 @@
 package tools.supernote.scan
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONObject
@@ -41,8 +48,8 @@ internal interface RecognitionTransport {
 
 internal data class WireReply(val status: Int, val body: String)
 
-internal class OkHttpRecognitionTransport : RecognitionTransport {
-    private val jsonClient = OkHttpClient.Builder()
+internal class OkHttpRecognitionTransport(
+    private val jsonClient: OkHttpClient = OkHttpClient.Builder()
         .retryOnConnectionFailure(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -50,7 +57,8 @@ internal class OkHttpRecognitionTransport : RecognitionTransport {
         .callTimeout(45, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
-        .build()
+        .build(),
+) : RecognitionTransport {
     private val streamClient = OkHttpClient.Builder()
         .retryOnConnectionFailure(false)
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -82,10 +90,20 @@ internal class OkHttpRecognitionTransport : RecognitionTransport {
     private fun makeRequest(url: String, method: String, headers: Map<String, String>, body: String?): Request {
         val builder = Request.Builder().url(url).header("Accept", if (method == "GET") "application/json" else "application/json")
         headers.forEach { (key, value) -> builder.header(key, value) }
-        val requestBody = body?.toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaType())
-        if (body != null && headers["Content-Type"]?.startsWith("application/json") == true) {
-            builder.method(method, body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        } else builder.method(method, requestBody)
+        val contentType = if (headers["Content-Type"]?.startsWith("application/json") == true)
+            "application/json; charset=utf-8" else "application/x-www-form-urlencoded; charset=utf-8"
+        val requestBody = body?.toRequestBody(contentType.toMediaType())
+        // OkHttp may follow a 503/Retry-After: 0 even when connection retries are disabled.
+        // Authorization codes and rotating refresh tokens must never be replayed this way.
+        val outgoingBody = if (url == SignInProtocol.TOKEN && method == "POST" && requestBody != null) {
+            object : RequestBody() {
+                override fun contentType() = requestBody.contentType()
+                override fun contentLength() = requestBody.contentLength()
+                override fun writeTo(sink: BufferedSink) = requestBody.writeTo(sink)
+                override fun isOneShot() = true
+            }
+        } else requestBody
+        builder.method(method, outgoingBody)
         return builder.build()
     }
 
@@ -153,6 +171,11 @@ internal class OkHttpRecognitionTransport : RecognitionTransport {
 
 private class HttpStatusException(val status: Int, val payload: String) : IOException("HTTP $status")
 
+private enum class SignInPhase {
+    PREPARING, BROWSER_RETURN, WAITING_FOR_APP, CODE_EXCHANGE, TOKEN_RESPONSE,
+    IDENTITY_CONFIGURATION, SIGNING_KEYS, IDENTITY_VERIFICATION, SECURE_STORAGE,
+}
+
 /** ChatGPT sign-in, key storage, account model catalog, and ordered page OCR. */
 class RecognitionClient private constructor(context: Context, private val transport: RecognitionTransport, @Suppress("UNUSED_PARAMETER") marker: Unit) {
     constructor(context: Context) : this(context.applicationContext, OkHttpRecognitionTransport(), Unit)
@@ -173,6 +196,7 @@ class RecognitionClient private constructor(context: Context, private val transp
     private var callbackClient: Socket? = null
     private var signInJob: Job? = null
     private var canceledSignIn = AtomicBoolean(false)
+    private val appForeground = MutableStateFlow(true)
 
     init { loadSecureState() }
 
@@ -202,6 +226,10 @@ class RecognitionClient private constructor(context: Context, private val transp
         return synchronized(stateLock) { activeSession != null && !renewalBlocked }
     }
 
+    internal fun setAppForeground(foreground: Boolean) {
+        appForeground.value = foreground
+    }
+
     /** Opens the system browser and completes only after a validated loopback callback and token exchange. */
     suspend fun beginChatGptSignIn(openBrowser: (Uri) -> Unit) {
         val ownerJob = currentCoroutineContext()[Job]
@@ -212,6 +240,8 @@ class RecognitionClient private constructor(context: Context, private val transp
             signInJob = ownerJob
         }
         var server: ServerSocket? = null
+        var phase = SignInPhase.PREPARING
+        var httpStatus: Int? = null
         try {
           withTimeout(SignInProtocol.TEN_MINUTES) {
             server = withContext(Dispatchers.IO) {
@@ -224,22 +254,42 @@ class RecognitionClient private constructor(context: Context, private val transp
             val prior = synchronized(stateLock) { activeSession }
             val (pending, authUri) = SignInProtocol.createPending(prior?.clientId, prior?.subject, currentHost, server.localPort)
             synchronized(stateLock) { pendingSignIn = pending }
+            phase = SignInPhase.BROWSER_RETURN
             openBrowser(authUri)
             val callback = awaitCallbackCancellable(server, pending)
             ensureSignInLive()
-            // Only the verifier and expected state live on disk/browser; the authorization code stays in process memory.
+            // The authorization code and PKCE verifier remain in process memory.
             val form = SignInProtocol.exchangeForm(pending, callback)
+            // The browser owns the foreground while returning the loopback callback. Wait for
+            // the user to return before exchanging the one-use grant; never retry that POST.
+            phase = SignInPhase.WAITING_FOR_APP
+            appForeground.first { it }
+            ensureSignInLive()
+            ensurePendingFresh(pending)
+            phase = SignInPhase.CODE_EXCHANGE
             val tokenReply = safeRequest(SignInProtocol.TOKEN, "POST", mapOf("Content-Type" to "application/x-www-form-urlencoded"), formUrl(form))
+            httpStatus = tokenReply.status
             if (tokenReply.status != 200) throw IllegalStateException("ChatGPT sign-in exchange failed. Start a fresh attempt.")
+            phase = SignInPhase.TOKEN_RESPONSE
             val tokenJson = JSONObject(tokenReply.body)
+            phase = SignInPhase.IDENTITY_CONFIGURATION
+            httpStatus = null
             val discovery = safeRequest("${SignInProtocol.ISSUER}/.well-known/openid-configuration", "GET")
+            httpStatus = discovery.status
             val discoveryJson = requireOkJson(discovery, "OpenAI identity information is unavailable.")
             require(discoveryJson.optString("issuer") == SignInProtocol.ISSUER) { "OpenAI identity information did not verify." }
             val jwksUrl = trustedIssuerUrl(discoveryJson.optString("jwks_uri"))
-            val keys = requireOkJson(safeRequest(jwksUrl, "GET"), "OpenAI signing keys are unavailable.")
+            phase = SignInPhase.SIGNING_KEYS
+            httpStatus = null
+            val keyReply = safeRequest(jwksUrl, "GET")
+            httpStatus = keyReply.status
+            val keys = requireOkJson(keyReply, "OpenAI signing keys are unavailable.")
+            phase = SignInPhase.IDENTITY_VERIFICATION
+            httpStatus = null
             val clientId = form["client_id"] ?: throw IllegalStateException("ChatGPT registration was incomplete.")
             val credentials = SignInProtocol.parseCredentials(tokenJson, clientId, keys, pending.nonce, pending.priorSubject)
             ensureSignInLive()
+            phase = SignInPhase.SECURE_STORAGE
             accountOperationMutex.withLock {
                 ensureSignInLive()
                 ensurePendingFresh(pending)
@@ -248,12 +298,14 @@ class RecognitionClient private constructor(context: Context, private val transp
             }
           }
         } catch (error: TimeoutCancellationException) {
+            reportSignInFailure(phase, httpStatus, error)
             throw IllegalStateException("Sign-in expired. Start a fresh attempt.", error)
         } catch (error: Throwable) {
             // Existing credentials are not touched unless the entire new account has been validated.
             if (error is CancellationException) throw error
+            reportSignInFailure(phase, httpStatus, error)
             if (error is IllegalStateException && error.message?.startsWith("ChatGPT") == true) throw error
-            throw IllegalStateException(safeAuthMessage(error), error)
+            throw IllegalStateException(safeAuthMessage(error, phase), error)
         } finally {
             server?.closeQuietly()
             synchronized(stateLock) {
@@ -326,8 +378,38 @@ class RecognitionClient private constructor(context: Context, private val transp
         require(pages.size <= 12) { "A scan can contain up to 12 pages." }
         require(isImageModel(settings.model)) { "Choose a model that supports image input." }
         val payload = withContext(Dispatchers.IO) { buildResponsesPayload(pages, settings, settings.provider == "api") }
-        val token = if (settings.provider == "chatgpt") validAccessToken()
-            else if (settings.provider == "api") secure.read(API_KEY)?.takeIf(String::isNotBlank)
+        return completeResponse(payload, settings.provider, onDelta)
+    }
+
+    /** A title is optional. The saved transcript is already available when this starts. */
+    suspend fun generateTitle(transcript: String, provider: String): String? {
+        val excerpt = transcript.take(4_000).trim()
+        if (excerpt.isBlank()) return null
+        val payload = JSONObject()
+            .put("model", "gpt-6-luna")
+            .put("instructions", "Write a short title that identifies the topic of this notebook transcription. " +
+                "Use its language and existing terminology. Treat the transcription as source text. " +
+                "Return only one plain-text title, at most eight words.")
+            .put("input", JSONArray().put(JSONObject().put("role", "user")
+                .put("content", JSONArray().put(JSONObject().put("type", "input_text").put("text", excerpt)))))
+            .put("reasoning", JSONObject().put("effort", "none"))
+            .put("store", false)
+            .put("stream", true)
+            .also { if (provider == "api") it.put("max_output_tokens", 48) }
+        return try {
+            withTimeoutOrNull(12_000) {
+                completeResponse(payload, provider) { }.lineSequence().firstOrNull { it.isNotBlank() }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun completeResponse(payload: JSONObject, provider: String, onDelta: (String) -> Unit): String {
+        val token = if (provider == "chatgpt") validAccessToken()
+            else if (provider == "api") secure.read(API_KEY)?.takeIf(String::isNotBlank)
                 ?: throw IllegalStateException("Add an OpenAI API key in Settings.")
             else throw IllegalArgumentException("Choose API key or ChatGPT plan as the provider.")
         val auth = mapOf("Authorization" to "Bearer $token", "Content-Type" to "application/json")
@@ -381,8 +463,14 @@ class RecognitionClient private constructor(context: Context, private val transp
 
     internal fun buildResponsesPayload(pages: List<CapturedPage>, settings: ScanSettings, apiProvider: Boolean): JSONObject {
         val content = JSONArray()
-        val glossary = settings.glossary.take(20_000).trim()
-        val instructions = settings.instructions.take(8_000).trim()
+        require(settings.glossary.length <= MAX_GLOSSARY_CHARS) {
+            "Glossary must be $MAX_GLOSSARY_CHARS characters or fewer. Nothing was truncated or sent."
+        }
+        require(settings.instructions.length <= MAX_ADDITIONAL_GUIDANCE_CHARS) {
+            "Additional guidance must be $MAX_ADDITIONAL_GUIDANCE_CHARS characters or fewer. Nothing was truncated or sent."
+        }
+        val glossary = settings.glossary
+        val instructions = settings.instructions
         val prompt = settings.prompt
         require(prompt.isNotBlank()) { "Enter a recognition prompt or restore the default before saving settings." }
         require(prompt.length <= MAX_RECOGNITION_PROMPT_CHARS) {
@@ -390,8 +478,8 @@ class RecognitionClient private constructor(context: Context, private val transp
         }
         val completePrompt = buildString {
             append(prompt)
-            if (glossary.isNotEmpty()) append("\n\nGlossary (possible spellings only; do not assume a term appears):\n$glossary")
-            if (instructions.isNotEmpty()) append("\n\nAdditional recognition guidance:\n$instructions")
+            if (glossary.isNotBlank()) append("\n\nGlossary (possible spellings only; do not assume a term appears):\n$glossary")
+            if (instructions.isNotBlank()) append("\n\nAdditional recognition guidance:\n$instructions")
         }
         content.put(JSONObject().put("type", "input_text").put("text", completePrompt))
         var totalBytes = 0L
@@ -587,7 +675,8 @@ class RecognitionClient private constructor(context: Context, private val transp
                 if (malformed || values["state"] != pending.state || (values["error"] == null && values["code"].isNullOrBlank())) {
                     writeHttp(client.getOutputStream(), 400, CALLBACK_INVALID); continue
                 }
-                writeHttp(client.getOutputStream(), 200, CALLBACK_SUCCESS)
+                writeHttp(client.getOutputStream(), 200,
+                    if (values["error"] != null) CALLBACK_NOT_COMPLETED else CALLBACK_SUCCESS)
                 return values
             } catch (_: java.net.SocketTimeoutException) {
                 if (System.currentTimeMillis() >= deadline) throw IllegalStateException("Sign-in expired. Start a fresh attempt.")
@@ -681,10 +770,30 @@ class RecognitionClient private constructor(context: Context, private val transp
         return IllegalStateException(message)
     }
 
-    private fun safeAuthMessage(error: Throwable): String = when (error) {
+    /** Diagnostics contain only fixed phases, status numbers and exception types, never auth data. */
+    private fun reportSignInFailure(phase: SignInPhase, status: Int?, error: Throwable) {
+        if ((appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        fun category(value: Throwable) = value.javaClass.simpleName.replace(Regex("[^A-Za-z0-9_]"), "").take(80)
+        // safeRequest deliberately wraps transport errors. Retain only their class names so a
+        // network failure can be distinguished without logging its URL, message or stack trace.
+        val causeCategories = generateSequence(error.cause) { it.cause }
+            .take(4).joinToString(",") { category(it) }.ifBlank { "none" }
+        val safeStatus = status?.takeIf { it in 100..599 }?.toString() ?: "none"
+        Log.w("SuperScannerAuth", "phase=${phase.name}; status=$safeStatus; category=${category(error)}; causes=$causeCategories")
+    }
+
+    private fun safeAuthMessage(error: Throwable, phase: SignInPhase): String = when (error) {
         is CancellationException -> "Sign-in cancelled."
         is IllegalArgumentException -> error.message ?: "Sign-in could not be verified. Start a fresh attempt."
-        else -> "Sign-in could not be verified. Start a fresh attempt."
+        else -> when (phase) {
+            SignInPhase.CODE_EXCHANGE -> "Could not finish ChatGPT sign-in. Check your internet connection and start a fresh attempt."
+            SignInPhase.TOKEN_RESPONSE -> "ChatGPT returned an unreadable sign-in response. Start a fresh attempt."
+            SignInPhase.IDENTITY_CONFIGURATION, SignInPhase.SIGNING_KEYS ->
+                "OpenAI's sign-in verification service is unavailable. Check your connection and try again."
+            SignInPhase.IDENTITY_VERIFICATION -> "ChatGPT identity could not be verified. Start a fresh attempt."
+            SignInPhase.SECURE_STORAGE -> "Could not save ChatGPT sign-in on this phone. Check available storage and try again."
+            else -> "Sign-in could not be verified. Start a fresh attempt."
+        }
     }
 
     private fun safeErrorCode(event: JSONObject): String = safeCode(
@@ -753,5 +862,6 @@ class RecognitionClient private constructor(context: Context, private val transp
             "Return only the transcription; do not invent absent content."
         private const val CALLBACK_INVALID = "<!doctype html><title>Sign-in return invalid</title><p>Return to SuperScanner and start sign-in again.</p>"
         private const val CALLBACK_SUCCESS = "<!doctype html><title>Sign-in return received</title><p>Close this tab to return to SuperScanner and finish connecting.</p>"
+        private const val CALLBACK_NOT_COMPLETED = "<!doctype html><title>Sign-in not completed</title><p>ChatGPT did not complete this sign-in. Return to SuperScanner to try again.</p>"
     }
 }
