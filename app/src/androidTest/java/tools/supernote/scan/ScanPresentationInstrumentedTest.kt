@@ -76,8 +76,7 @@ class ScanPresentationInstrumentedTest {
         compose.onNodeWithTag("open_settings").assertExists().performClick()
         compose.waitUntil(5_000) { vm.ui.value.screen == AppScreen.SETTINGS }
         compose.onNodeWithText("Settings").assertExists()
-
-        vm.cancelSettings()
+        compose.onNodeWithTag("settings_back").assertExists().performClick()
         compose.waitUntil(5_000) { vm.ui.value.screen == AppScreen.SCAN }
         compose.onNodeWithTag("scan_overflow").performClick()
         compose.onNodeWithTag("history_button").assertExists().performClick()
@@ -118,6 +117,7 @@ class ScanPresentationInstrumentedTest {
         compose.onNodeWithTag("history_button").performClick()
         compose.onNodeWithTag("history_open_${active.id}").performClick()
         compose.waitUntil(5_000) { vm.ui.value.screen == AppScreen.RESULT }
+        compose.onNodeWithContentDescription("Back to history").assertExists()
         compose.onNodeWithTag("recognition_result_text").assertExists()
         compose.onNodeWithTag("recognize_retry").assertExists()
         compose.onNodeWithTag("rerecognition_hints").assertDoesNotExist()

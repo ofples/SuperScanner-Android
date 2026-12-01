@@ -167,7 +167,7 @@ internal class NativeLinkViewModel internal constructor(
                 _ui.update { it.copy(devices = found.distinctBy(NativeDevice::identifier),
                     selectedDeviceId = found.distinctBy(NativeDevice::identifier).singleOrNull()?.identifier,
                     operation = NativeLinkOperation.NONE,
-                    message = if (found.isEmpty()) "No Supernote found. Check the same Wi-Fi and try again." else "Choose your Supernote, then pair.",
+                    message = if (found.isEmpty()) "No Supernote found. Check the same Wi-Fi and try again." else "",
                     error = "") }
             } catch (cancelled: CancellationException) {
                 throw cancelled

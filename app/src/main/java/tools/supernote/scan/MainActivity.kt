@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -174,7 +176,7 @@ private fun LayoutCoordinates.rectInRoot(): Rect {
     return Rect(position.x, position.y, position.x + size.width, position.y + size.height)
 }
 
-private enum class ActionIcon { SETTINGS, LINK, CLOSE, BACK, DELETE, DEVICE, MORE }
+private enum class ActionIcon { SETTINGS, LINK, CLOSE, BACK, DELETE, DEVICE, MORE, EDIT }
 
 @Composable
 private fun ActionIconButton(
@@ -190,8 +192,8 @@ private fun ActionIconButton(
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .semantics { contentDescription = description }
         .testTag(tag), contentAlignment = Alignment.Center) {
-        if (icon == ActionIcon.LINK) {
-            Icon(painterResource(R.drawable.ic_material_link), contentDescription = null,
+        if (icon == ActionIcon.LINK || icon == ActionIcon.EDIT) {
+            Icon(painterResource(if (icon == ActionIcon.EDIT) R.drawable.ic_material_edit else R.drawable.ic_material_link), contentDescription = null,
                 modifier = Modifier.size(24.dp), tint = tint)
         } else Canvas(Modifier.size(24.dp)) {
             val scale = size.minDimension / 24f
@@ -241,6 +243,7 @@ private fun ActionIconButton(
                 ActionIcon.MORE -> {
                     listOf(5f, 12f, 19f).forEach { x -> drawCircle(tint, 1.8f * scale, point(x, 12f)) }
                 }
+                ActionIcon.EDIT -> Unit
             }
         }
     }
@@ -275,6 +278,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val sampleLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == Activity.RESULT_OK) appViewModel.markCaptureExperience()
         }
@@ -459,8 +463,22 @@ internal fun ScannerApp(
                         AppScreen.CLIPBOARD -> if (nativeLinkVm != null) "Supernote Linking" else "Clipboard"
                     }) },
                     navigationIcon = {
-                        if (state.screen == AppScreen.HISTORY) ActionIconButton(onClick = vm::closeHistory,
-                            icon = ActionIcon.BACK, description = "Back to scan", tag = "history_back")
+                        when (state.screen) {
+                            AppScreen.HISTORY -> ActionIconButton(onClick = vm::closeHistory,
+                                icon = ActionIcon.BACK, description = "Back to scan", tag = "history_back")
+                            AppScreen.RESULT -> ActionIconButton(onClick = vm::backFromResult,
+                                icon = ActionIcon.BACK,
+                                description = if (state.selectedHistoryId != null) "Back to history" else "Back to scan",
+                                tag = "back_to_scan")
+                            AppScreen.SETTINGS -> ActionIconButton(onClick = vm::cancelSettings,
+                                icon = ActionIcon.BACK, description = "Back from settings", tag = "settings_back",
+                                enabled = !state.isSavingSettings)
+                            AppScreen.CLIPBOARD -> ActionIconButton(onClick = leaveClipboard,
+                                icon = ActionIcon.BACK,
+                                description = if (nativeLinkVm != null) "Back from Supernote Linking" else "Back from clipboard",
+                                tag = "clipboard_back")
+                            else -> Unit
+                        }
                     },
                     actions = {
                         if (!sampleMode && state.screen in setOf(AppScreen.SCAN, AppScreen.RESULT, AppScreen.SETTINGS)) {
@@ -471,18 +489,11 @@ internal fun ScannerApp(
                                 description = if (nativeLinkVm != null) "Open Supernote Linking" else "Open clipboard bridge",
                                 tag = if (nativeLinkVm != null) "open_native_link" else "open_clipboard")
                         }
-                        if (state.screen == AppScreen.CLIPBOARD) {
-                            TextButton(onClick = leaveClipboard,
-                                modifier = Modifier.semantics { contentDescription = if (nativeLinkVm != null) "Back from Supernote Linking" else "Back from clipboard" }
-                                    .testTag("clipboard_back")) {
-                                Text("Back")
-                            }
-                        }
                     }
                 )
             }
         ) { insets ->
-            Surface(Modifier.fillMaxSize().padding(insets), color = MaterialTheme.colorScheme.background) {
+            Surface(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets), color = MaterialTheme.colorScheme.background) {
                 when (state.screen) {
                     AppScreen.SCAN -> ScanScreen(state, vm, openSample, sampleMode, nextSamplePage,
                         nativeLinkAvailable = nativeLinkVm != null,
@@ -516,7 +527,7 @@ internal fun ScannerApp(
             title = { Text(if (state.storageError.isNotBlank()) "Discard damaged scan?" else "Clear captured pages?") },
             text = { Text(if (state.storageError.isNotBlank())
                 "The saved session could not be read. Starting fresh clears saved page files."
-            else "This clears the captured images. Your saved recognized text, settings, and account will be kept.") },
+            else "This removes all captured pages from this scan.") },
             confirmButton = { TextButton(onClick = { if (state.storageError.isNotBlank()) vm.confirmNewScan() else vm.confirmClearPages() }) {
                 Text(if (state.storageError.isNotBlank()) "Discard damaged scan and start fresh" else "Clear pages")
             } },
@@ -574,10 +585,10 @@ internal fun ScannerApp(
         )
     }
     state.showDeletePageId?.let { id ->
+        val pageNumber = state.pages.indexOfFirst { it.id == id } + 1
         AlertDialog(
             onDismissRequest = vm::cancelDeletePage,
-            title = { Text("Delete page?") },
-            text = { Text("Page ${state.pages.indexOfFirst { it.id == id } + 1} will be removed from this scan.") },
+            title = { Text(if (pageNumber > 0) "Delete page $pageNumber?" else "Delete page?") },
             confirmButton = { TextButton(onClick = vm::confirmDeletePage) { Text("Delete") } },
             dismissButton = { TextButton(onClick = vm::cancelDeletePage) { Text("Cancel") } },
         )
@@ -754,6 +765,8 @@ private fun ScanScreen(
         val statusBar: @Composable (Modifier, Boolean) -> Unit = { modifier, compact ->
             Row(modifier.height(if (compact) 44.dp else 48.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (sampleMode) ActionIconButton(onClick = onExitSample, icon = ActionIcon.BACK,
+                    description = "Exit sample scan", tag = "exit_sample_scan")
                 Text(if (sampleMode && compact) "Sample" else if (sampleMode) "Offline sample" else state.connectionMessage,
                     Modifier.weight(1f).semantics {
                         contentDescription = if (sampleMode) "Offline sample" else "Mirror connection status: ${state.connectionMessage}"
@@ -768,16 +781,15 @@ private fun ScanScreen(
                     ActionIconButton(onClick = vm::showDeviceChooser, icon = ActionIcon.DEVICE,
                         description = "Choose a Supernote", tag = "choose_device")
                 }
-                if (sampleMode) {
-                    ActionIconButton(onClick = onExitSample, icon = ActionIcon.CLOSE,
-                        description = "Exit sample scan", tag = "exit_sample_scan")
-                } else {
+                if (!sampleMode) {
                     Box {
                         ActionIconButton(onClick = { scanMenuExpanded = true }, icon = ActionIcon.MORE,
                             description = "More scan actions", tag = "scan_overflow")
                         DropdownMenu(expanded = scanMenuExpanded, onDismissRequest = { scanMenuExpanded = false }) {
                             if (state.pages.isNotEmpty()) DropdownMenuItem(
-                                text = { Text("New scan") }, onClick = {
+                                text = { Text("New scan") }, leadingIcon = {
+                                    Icon(painterResource(R.drawable.ic_material_document_scanner), contentDescription = null)
+                                }, onClick = {
                                     scanMenuExpanded = false
                                     vm.requestClearPages()
                                 }, enabled = !state.isSavingCapture && !state.isRecognizing &&
@@ -1105,8 +1117,27 @@ private fun ResultScreen(state: AppUiState, vm: AppViewModel, context: Context) 
             Text(title.ifBlank { "Recognized text" }, Modifier.weight(1f).testTag("result_title"),
                 style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            TextButton(onClick = { titleDraft = title; showTitleEditor = true },
-                modifier = Modifier.testTag("edit_result_title")) { Text("Edit title") }
+            ActionIconButton(onClick = { titleDraft = title; showTitleEditor = true },
+                icon = ActionIcon.EDIT, description = "Edit title", tag = "edit_result_title")
+        }
+        if (vm.isSample) {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                Text("Sample transcript · no AI request", Modifier.fillMaxWidth().padding(12.dp)
+                    .testTag("sample_transcript_label"), style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer)
+            }
+        }
+        OutlinedTextField(value = resultText, onValueChange = vm::updateResultText,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 176.dp, max = 224.dp)
+                .semantics { contentDescription = "Editable recognized text" }.testTag("recognition_result_text"),
+            enabled = !state.isRecognizing && state.storageError.isBlank(),
+            label = { Text("Recognized text") }, placeholder = { Text("A completed transcription will appear here.") },
+            minLines = 7, maxLines = 12)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { copyText(context, resultText) }, enabled = resultText.isNotEmpty(),
+                modifier = Modifier.weight(1f).height(48.dp).semantics { contentDescription = "Copy recognized text" }) { Text("Copy") }
+            OutlinedButton(onClick = { shareText(context, resultText) }, enabled = resultText.isNotEmpty(),
+                modifier = Modifier.weight(1f).height(48.dp).semantics { contentDescription = "Share recognized text" }) { Text("Share") }
         }
         if (sources.isNotEmpty()) {
             Text("${sources.size} source page${if (sources.size == 1) "" else "s"}",
@@ -1130,19 +1161,6 @@ private fun ResultScreen(state: AppUiState, vm: AppViewModel, context: Context) 
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.testTag("result_sources_incomplete"))
         }
-        if (sources.isNotEmpty() && !state.resultSourcesIncomplete) {
-            Button(onClick = { showHintsEditor = true }, enabled = !state.isSavingCapture && state.storageError.isBlank(),
-                modifier = Modifier.fillMaxWidth().height(46.dp).testTag("recognize_retry")) {
-                Text(if (sources.size == 1) "Re-recognize page" else "Re-recognize all ${sources.size} pages")
-            }
-        }
-        if (vm.isSample) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-                Text("Sample transcript · no AI request", Modifier.fillMaxWidth().padding(12.dp)
-                    .testTag("sample_transcript_label"), style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer)
-            }
-        }
         if (state.recognitionError.isNotBlank()) {
             Text(state.recognitionError, color = MaterialTheme.colorScheme.error, maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
@@ -1155,21 +1173,11 @@ private fun ResultScreen(state: AppUiState, vm: AppViewModel, context: Context) 
                 }, modifier = Modifier.testTag("recognition_manage_usage")) { Text("Manage ChatGPT usage") }
             }
         }
-        OutlinedTextField(value = resultText, onValueChange = vm::updateResultText,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 260.dp)
-                .semantics { contentDescription = "Editable recognized text" }.testTag("recognition_result_text"),
-            enabled = !state.isRecognizing && state.storageError.isBlank(),
-            label = { Text("Recognized text") }, placeholder = { Text("A completed transcription will appear here.") },
-            minLines = 10, maxLines = 24)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { copyText(context, resultText) }, enabled = resultText.isNotEmpty(),
-                modifier = Modifier.weight(1f).height(48.dp).semantics { contentDescription = "Copy recognized text" }) { Text("Copy") }
-            OutlinedButton(onClick = { shareText(context, resultText) }, enabled = resultText.isNotEmpty(),
-                modifier = Modifier.weight(1f).height(48.dp).semantics { contentDescription = "Share recognized text" }) { Text("Share") }
-        }
-        OutlinedButton(onClick = vm::backFromResult,
-            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("back_to_scan")) {
-            Text(if (state.selectedHistoryId != null) "Back to history" else "Back to scan")
+        if (sources.isNotEmpty() && !state.resultSourcesIncomplete) {
+            Button(onClick = { showHintsEditor = true }, enabled = !state.isSavingCapture && state.storageError.isBlank(),
+                modifier = Modifier.fillMaxWidth().height(46.dp).testTag("recognize_retry")) {
+                Text(if (sources.size == 1) "Re-recognize page" else "Re-recognize all ${sources.size} pages")
+            }
         }
     }
     if (showTitleEditor) AlertDialog(

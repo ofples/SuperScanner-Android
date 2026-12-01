@@ -31,8 +31,8 @@ android {
         applicationId = "com.yukti.superscanner"
         minSdk = 26
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.7.1"
+        versionCode = 20
+        versionName = "0.7.2"
 
         testInstrumentationRunner = "tools.supernote.scan.SafeAndroidJUnitRunner"
     }
@@ -50,7 +50,9 @@ android {
 
     buildTypes {
         getByName("release") {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             signingConfig = if (signRelease) signingConfigs.getByName("upload") else null
         }
     }

@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -86,6 +87,11 @@ class NativeLinkWorkflowInstrumentedTest {
         compose.onNodeWithText("Don’t send sensitive text", substring = true).assertExists()
         compose.onNodeWithTag("native_link_safety_done").performClick()
         compose.onNodeWithText("About Supernote Linking").assertDoesNotExist()
+        compose.onNodeWithTag("clipboard_back").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back from Supernote Linking").assertExists()
+        compose.onNodeWithText("Back").assertDoesNotExist()
+        compose.onNodeWithTag("clipboard_back").performClick()
+        compose.waitUntil(5_000) { scanVm.ui.value.screen == AppScreen.SCAN }
     }
 
     @Test

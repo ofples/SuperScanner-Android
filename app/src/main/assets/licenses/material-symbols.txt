@@ -1,4 +1,4 @@
-Google Material Symbols Rounded (Link, History, Settings, and Arrow Forward)
+Google Material Symbols Rounded (Link, History, Settings, Arrow Forward, Document Scanner, and Edit)
 https://github.com/google/material-design-icons
 The original SVG paths were packaged as Android VectorDrawables.
 

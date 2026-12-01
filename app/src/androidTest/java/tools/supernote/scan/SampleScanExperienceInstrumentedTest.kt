@@ -202,6 +202,7 @@ class SampleScanExperienceInstrumentedTest {
     @Test
     fun capturesPreviewsZoomsSharesSavesAndRecognizesOfflineSample() {
         compose.onNodeWithText("Offline sample").assertExists()
+        compose.onNodeWithTag("exit_sample_scan").assertIsDisplayed()
         compose.onNodeWithText("No account or network needed.").assertExists()
         compose.onNodeWithContentDescription("Offline sample").assertExists()
         compose.onNodeWithTag("snap_button").assertExists()
@@ -361,7 +362,7 @@ class SampleScanExperienceInstrumentedTest {
         assertTrue(displayedTranscript.contains("The weekend list"))
         captureEvidence("sample-result-offline")
 
-        compose.onNodeWithTag("back_to_scan").performScrollTo().performClick()
+        compose.onNodeWithTag("back_to_scan").assertIsDisplayed().performClick()
         compose.waitUntil(5_000) {
             runCatching { compose.onNodeWithTag("snap_button").assertExists() }.isSuccess
         }
